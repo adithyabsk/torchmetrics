@@ -17,6 +17,7 @@ import json
 from copy import deepcopy
 from functools import partial
 from itertools import product
+from typing import Optional
 from typing import Any
 
 import numpy as np
@@ -33,7 +34,10 @@ from torchmetrics.utilities.imports import (
     _FASTER_COCO_EVAL_AVAILABLE,
     _PYCOCOTOOLS_AVAILABLE,
 )
+from unittests import NUM_PROCESSES, USE_PYTEST_POOL
+from unittests._helpers import _IS_WINDOWS
 from unittests._helpers.testers import MetricTester
+from unittests.conftest import setup_ddp
 from unittests.detection import _DETECTION_BBOX, _DETECTION_SEGM, _DETECTION_VAL
 
 
@@ -1096,3 +1100,498 @@ def test_mean_average_precision_custom_thresholds_functional(backend):
         box_format="xyxy",
         iou_type="bbox",
     )
+
+
+# =============================================================================
+# DDP tests for unequal image distribution (indexed tensor sync)
+# =============================================================================
+
+# Lazy-loaded COCO data cache for DDP tests. We use module-level caching instead of
+# pytest fixtures because DDP tests run via pytest.pool.map() in separate worker processes.
+_coco_bbox_data_flat: Optional[tuple[list, list]] = None
+_coco_segm_data_flat: Optional[tuple[list, list]] = None
+
+
+def _get_coco_data_flat(iou_type: str) -> tuple[list, list]:
+    """Load and cache COCO validation data as flat lists (not batched).
+
+    Args:
+        iou_type: Either "bbox" or "segm".
+
+    Returns:
+        Tuple of (preds, targets) as flat lists in torchmetrics format.
+
+    """
+    global _coco_bbox_data_flat, _coco_segm_data_flat
+
+    if iou_type == "bbox":
+        if _coco_bbox_data_flat is None:
+            _coco_bbox_data_flat = MeanAveragePrecision().coco_to_tm(_DETECTION_BBOX, _DETECTION_VAL, iou_type="bbox")
+        return _coco_bbox_data_flat
+
+    if _coco_segm_data_flat is None:
+        _coco_segm_data_flat = MeanAveragePrecision().coco_to_tm(_DETECTION_SEGM, _DETECTION_VAL, iou_type="segm")
+    return _coco_segm_data_flat
+
+
+# Distribution for unequal DDP tests: 60 vs 40 images (from 100 total COCO images)
+_IMAGES_PER_RANK_UNEQUAL = [60, 40]
+_TOTAL_IMAGES_UNEQUAL = sum(_IMAGES_PER_RANK_UNEQUAL)
+_METRICS_TO_CHECK_DDP = ["map", "map_50", "map_75", "mar_100"]
+
+# Tolerance for DDP vs Single-rank: must match exactly (tests our distributed sync)
+# Tolerance for COCO API: 1e-2 matches existing tests (known implementation differences)
+_ATOL_DDP_VS_SINGLE = 1e-6
+_ATOL_VS_COCO_API = 1e-2
+
+
+def _generate_random_detection_data(num_images: int, seed: int = 42):
+    """Generate random detection data for testing.
+
+    Args:
+        num_images: Number of images to generate data for.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        Tuple of (preds, targets) lists in torchmetrics format.
+
+    """
+    rng = torch.Generator().manual_seed(seed)
+    preds = []
+    targets = []
+    for _ in range(num_images):
+        n_boxes = torch.randint(1, 5, (1,), generator=rng).item()
+        preds.append({
+            "boxes": torch.rand(n_boxes, 4, generator=rng) * 100,
+            "scores": torch.rand(n_boxes, generator=rng),
+            "labels": torch.randint(0, 5, (n_boxes,), generator=rng),
+        })
+        targets.append({
+            "boxes": torch.rand(n_boxes, 4, generator=rng) * 100,
+            "labels": torch.randint(0, 5, (n_boxes,), generator=rng),
+        })
+    return preds, targets
+
+
+def _generate_random_detection_data_with_masks(num_images: int, seed: int = 42):
+    """Generate detection data including masks for segm mode.
+
+    Args:
+        num_images: Number of images to generate data for.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        Tuple of (preds, targets) lists with boxes and masks.
+
+    """
+    rng = torch.Generator().manual_seed(seed)
+    preds = []
+    targets = []
+    for _ in range(num_images):
+        n_boxes = torch.randint(1, 5, (1,), generator=rng).item()
+        preds.append({
+            "boxes": torch.rand(n_boxes, 4, generator=rng) * 100,
+            "scores": torch.rand(n_boxes, generator=rng),
+            "labels": torch.randint(0, 5, (n_boxes,), generator=rng),
+            "masks": torch.randint(0, 2, (n_boxes, 32, 32), generator=rng, dtype=torch.uint8).bool(),
+        })
+        targets.append({
+            "boxes": torch.rand(n_boxes, 4, generator=rng) * 100,
+            "labels": torch.randint(0, 5, (n_boxes,), generator=rng),
+            "masks": torch.randint(0, 2, (n_boxes, 32, 32), generator=rng, dtype=torch.uint8).bool(),
+        })
+    return preds, targets
+
+
+def _test_map_unequal_images_bbox(rank: int) -> None:
+    """Test MeanAveragePrecision with unequal image counts per rank (bbox only).
+
+    Rank 0 gets 3 images, rank 1 gets 2 images to test that the indexed tensor
+    sync approach correctly handles unequal distribution (common with drop_last=False).
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    images_per_rank = [3, 2]
+    my_images = images_per_rank[rank]
+
+    preds, targets = _generate_random_detection_data(my_images, seed=42 + rank)
+
+    metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools")
+    metric.update(preds, targets)
+    result = metric.compute()
+
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "map" in result, f"Expected 'map' key in result, got {result.keys()}"
+
+
+def _test_map_unequal_images_segm(rank: int) -> None:
+    """Test MeanAveragePrecision with unequal image counts per rank (segm mode).
+
+    Rank 0 gets 3 images, rank 1 gets 2 images to test that the indexed tensor
+    sync approach correctly handles unequal distribution for segmentation masks.
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    images_per_rank = [3, 2]
+    my_images = images_per_rank[rank]
+
+    preds, targets = _generate_random_detection_data(my_images, seed=42 + rank)
+
+    # Add dummy masks for segm mode
+    for p in preds:
+        n = p["boxes"].shape[0]
+        p["masks"] = torch.randint(0, 2, (n, 32, 32), dtype=torch.bool)
+    for t in targets:
+        n = t["boxes"].shape[0]
+        t["masks"] = torch.randint(0, 2, (n, 32, 32), dtype=torch.bool)
+
+    metric = MeanAveragePrecision(iou_type="segm", backend="pycocotools")
+    metric.update(preds, targets)
+    result = metric.compute()
+
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "map" in result, f"Expected 'map' key in result, got {result.keys()}"
+
+
+def _test_map_unequal_images_bbox_segm(rank: int) -> None:
+    """Test MeanAveragePrecision with unequal image counts per rank (combined bbox+segm mode).
+
+    Rank 0 gets 3 images, rank 1 gets 2 images to test that the indexed tensor
+    sync approach correctly handles unequal distribution for both boxes and masks.
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    images_per_rank = [3, 2]
+    my_images = images_per_rank[rank]
+
+    preds, targets = _generate_random_detection_data(my_images, seed=42 + rank)
+
+    # Add dummy masks for combined mode
+    for p in preds:
+        n = p["boxes"].shape[0]
+        p["masks"] = torch.randint(0, 2, (n, 32, 32), dtype=torch.bool)
+    for t in targets:
+        n = t["boxes"].shape[0]
+        t["masks"] = torch.randint(0, 2, (n, 32, 32), dtype=torch.bool)
+
+    metric = MeanAveragePrecision(iou_type=("bbox", "segm"), backend="pycocotools")
+    metric.update(preds, targets)
+    result = metric.compute()
+
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "bbox_map" in result, f"Expected 'bbox_map' key in result for bbox, got {result.keys()}"
+    assert "segm_map" in result, f"Expected 'segm_map' key in result for segm, got {result.keys()}"
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_unequal_images_bbox_ddp():
+    """Test MeanAveragePrecision with unequal image counts per rank using bbox iou_type."""
+    pytest.pool.map(_test_map_unequal_images_bbox, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_unequal_images_segm_ddp():
+    """Test MeanAveragePrecision with unequal image counts per rank using segm iou_type."""
+    pytest.pool.map(_test_map_unequal_images_segm, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_unequal_images_bbox_segm_ddp():
+    """Test MeanAveragePrecision with unequal image counts per rank using combined bbox+segm iou_type."""
+    pytest.pool.map(_test_map_unequal_images_bbox_segm, range(NUM_PROCESSES))
+
+
+def _test_map_ddp_correctness_bbox(rank: int) -> None:
+    """Verify DDP bbox sync produces same result as single-rank and COCO API using real COCO data.
+
+    3-way comparison:
+    1. DDP result (distributed computation with unequal image distribution)
+    2. Single-rank result (torchmetrics with sync_on_compute=False)
+    3. COCO API result (raw pycocotools COCOeval)
+
+    Tolerances:
+    - DDP vs Single-rank: 1e-6 (must match exactly - tests distributed sync correctness)
+    - DDP/Single-rank vs COCO API: 1e-2 (known implementation differences, matches existing tests)
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    ddp_rank = torch.distributed.get_rank()
+
+    # Load real COCO validation data (same on all ranks)
+    all_preds, all_targets = _get_coco_data_flat("bbox")
+
+    # Reference 1: Single-rank torchmetrics (sync_on_compute=False avoids DDP collectives)
+    ref_metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools", box_format="xywh", sync_on_compute=False)
+    ref_metric.update(all_preds, all_targets)
+    single_rank_result = ref_metric.compute()
+
+    # Reference 2: Raw COCO API (reuse existing function)
+    # Note: _compare_against_coco_fn ignores its preds/target args and loads from COCO test files directly
+    coco_api_result = _compare_against_coco_fn([], [], iou_type="bbox", class_metrics=False)
+
+    # Each rank gets its slice (unequal distribution)
+    start = sum(_IMAGES_PER_RANK_UNEQUAL[:ddp_rank])
+    end = start + _IMAGES_PER_RANK_UNEQUAL[ddp_rank]
+    my_preds = all_preds[start:end]
+    my_targets = all_targets[start:end]
+
+    # Compute with DDP
+    metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools", box_format="xywh")
+    metric.update(my_preds, my_targets)
+    ddp_result = metric.compute()
+
+    # Verify 3-way correctness
+    for key in _METRICS_TO_CHECK_DDP:
+        if single_rank_result[key].numel() == 1 and single_rank_result[key].item() != -1:
+            # DDP == Single-rank (verifies distributed sync correctness - tight tolerance)
+            assert torch.allclose(ddp_result[key], single_rank_result[key], atol=_ATOL_DDP_VS_SINGLE), (
+                f"DDP vs Single-rank mismatch for {key}: ddp={ddp_result[key]}, single={single_rank_result[key]}"
+            )
+            # DDP == COCO API (verifies overall correctness - looser tolerance for known differences)
+            assert torch.allclose(ddp_result[key], coco_api_result[key], atol=_ATOL_VS_COCO_API), (
+                f"DDP vs COCO API mismatch for {key}: ddp={ddp_result[key]}, coco={coco_api_result[key]}"
+            )
+            # Single-rank == COCO API (sanity check - looser tolerance)
+            assert torch.allclose(single_rank_result[key], coco_api_result[key], atol=_ATOL_VS_COCO_API), (
+                f"Single-rank vs COCO API mismatch for {key}: "
+                f"single={single_rank_result[key]}, coco={coco_api_result[key]}"
+            )
+
+
+def _test_map_ddp_correctness_segm(rank: int) -> None:
+    """Verify DDP segm sync produces same result as single-rank and COCO API using real COCO data.
+
+    3-way comparison:
+    1. DDP result (distributed computation with unequal image distribution)
+    2. Single-rank result (torchmetrics with sync_on_compute=False)
+    3. COCO API result (raw pycocotools COCOeval)
+
+    Tolerances:
+    - DDP vs Single-rank: 1e-6 (must match exactly - tests distributed sync correctness)
+    - DDP/Single-rank vs COCO API: 1e-2 (known implementation differences, matches existing tests)
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    ddp_rank = torch.distributed.get_rank()
+
+    # Load real COCO validation data with masks (same on all ranks)
+    all_preds, all_targets = _get_coco_data_flat("segm")
+
+    # Reference 1: Single-rank torchmetrics (sync_on_compute=False avoids DDP collectives)
+    ref_metric = MeanAveragePrecision(iou_type="segm", backend="pycocotools", box_format="xywh", sync_on_compute=False)
+    ref_metric.update(all_preds, all_targets)
+    single_rank_result = ref_metric.compute()
+
+    # Reference 2: Raw COCO API (reuse existing function)
+    # Note: _compare_against_coco_fn ignores its preds/target args and loads from COCO test files directly
+    coco_api_result = _compare_against_coco_fn([], [], iou_type="segm", class_metrics=False)
+
+    # Each rank gets its slice (unequal distribution)
+    start = sum(_IMAGES_PER_RANK_UNEQUAL[:ddp_rank])
+    end = start + _IMAGES_PER_RANK_UNEQUAL[ddp_rank]
+    my_preds = all_preds[start:end]
+    my_targets = all_targets[start:end]
+
+    # Compute with DDP
+    metric = MeanAveragePrecision(iou_type="segm", backend="pycocotools", box_format="xywh")
+    metric.update(my_preds, my_targets)
+    ddp_result = metric.compute()
+
+    # Verify 3-way correctness
+    for key in _METRICS_TO_CHECK_DDP:
+        if single_rank_result[key].numel() == 1 and single_rank_result[key].item() != -1:
+            # DDP == Single-rank (verifies distributed sync correctness - tight tolerance)
+            assert torch.allclose(ddp_result[key], single_rank_result[key], atol=_ATOL_DDP_VS_SINGLE), (
+                f"DDP vs Single-rank mismatch for {key}: ddp={ddp_result[key]}, single={single_rank_result[key]}"
+            )
+            # DDP == COCO API (verifies overall correctness - looser tolerance for known differences)
+            assert torch.allclose(ddp_result[key], coco_api_result[key], atol=_ATOL_VS_COCO_API), (
+                f"DDP vs COCO API mismatch for {key}: ddp={ddp_result[key]}, coco={coco_api_result[key]}"
+            )
+            # Single-rank == COCO API (sanity check - looser tolerance)
+            assert torch.allclose(single_rank_result[key], coco_api_result[key], atol=_ATOL_VS_COCO_API), (
+                f"Single-rank vs COCO API mismatch for {key}: "
+                f"single={single_rank_result[key]}, coco={coco_api_result[key]}"
+            )
+
+
+def _test_map_ddp_correctness_bbox_segm(rank: int) -> None:
+    """Verify DDP combined bbox+segm sync produces same result as single-rank computation.
+
+    Note: Uses random data and 2-way comparison only (DDP vs Single-rank).
+    COCO test data doesn't include both boxes and masks together - the segm data only has
+    masks, bbox data only has boxes - so we cannot do 3-way COCO API comparison.
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+    ddp_rank = torch.distributed.get_rank()
+
+    # Generate data with both boxes and masks (required for combined mode)
+    all_preds, all_targets = _generate_random_detection_data_with_masks(_TOTAL_IMAGES_UNEQUAL, seed=42)
+
+    # Reference: Single-rank torchmetrics (sync_on_compute=False avoids DDP collectives)
+    ref_metric = MeanAveragePrecision(
+        iou_type=("bbox", "segm"), backend="pycocotools", box_format="xyxy", sync_on_compute=False
+    )
+    ref_metric.update(all_preds, all_targets)
+    single_rank_result = ref_metric.compute()
+
+    # Each rank gets its slice (unequal distribution)
+    start = sum(_IMAGES_PER_RANK_UNEQUAL[:ddp_rank])
+    end = start + _IMAGES_PER_RANK_UNEQUAL[ddp_rank]
+    my_preds = all_preds[start:end]
+    my_targets = all_targets[start:end]
+
+    # Compute with DDP (random data uses xyxy box format)
+    metric = MeanAveragePrecision(iou_type=("bbox", "segm"), backend="pycocotools", box_format="xyxy")
+    metric.update(my_preds, my_targets)
+    ddp_result = metric.compute()
+
+    # Verify DDP == Single-rank (2-way comparison - no COCO API reference for combined mode)
+    for prefix in ["bbox_", "segm_"]:
+        for key in _METRICS_TO_CHECK_DDP:
+            full_key = f"{prefix}{key}"
+            if (
+                full_key in single_rank_result
+                and single_rank_result[full_key].numel() == 1
+                and single_rank_result[full_key].item() != -1
+            ):
+                assert torch.allclose(ddp_result[full_key], single_rank_result[full_key], atol=_ATOL_DDP_VS_SINGLE), (
+                    f"DDP vs Single-rank mismatch for {full_key}: "
+                    f"ddp={ddp_result[full_key]}, single={single_rank_result[full_key]}"
+                )
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_ddp_correctness_bbox():
+    """Verify DDP sync produces identical results to single-rank and COCO API for bbox."""
+    pytest.pool.map(_test_map_ddp_correctness_bbox, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_ddp_correctness_segm():
+    """Verify DDP sync produces identical results to single-rank and COCO API for segm."""
+    pytest.pool.map(_test_map_ddp_correctness_segm, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_ddp_correctness_bbox_segm():
+    """Verify DDP sync produces identical results to single-rank computation for combined bbox+segm."""
+    pytest.pool.map(_test_map_ddp_correctness_bbox_segm, range(NUM_PROCESSES))
+
+
+def _test_map_sync_unsync_pattern(rank: int) -> None:
+    """Test that sync/unsync pattern works correctly without corrupting state.
+
+    This is a regression test to ensure that the indexed tensor sync approach
+    handles multiple sync() -> unsync() -> sync() cycles correctly without
+    double-applying image index offsets.
+
+    """
+    setup_ddp(rank, NUM_PROCESSES)
+
+    images_per_rank = [3, 2]
+    my_images = images_per_rank[rank]
+
+    preds, targets = _generate_random_detection_data(my_images, seed=42 + rank)
+
+    metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools")
+    metric.update(preds, targets)
+
+    # First sync/compute cycle
+    metric.sync()
+    result1 = metric.compute()
+
+    # Unsync to restore pre-sync state
+    metric.unsync()
+
+    # Second sync/compute cycle - should produce identical results
+    metric.sync()
+    result2 = metric.compute()
+
+    # Results should be identical (no double-application of offsets)
+    for key in ["map", "map_50", "map_75", "mar_100"]:
+        if result1[key].numel() == 1 and result1[key].item() != -1:
+            assert torch.allclose(result1[key], result2[key], atol=1e-6), (
+                f"sync/unsync pattern corrupted {key}: first={result1[key]}, second={result2[key]}"
+            )
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_sync_unsync_pattern():
+    """Test that sync/unsync pattern works correctly without corrupting state."""
+    pytest.pool.map(_test_map_sync_unsync_pattern, range(NUM_PROCESSES))
+
+
+def _test_map_empty_images(rank: int) -> None:
+    """Test that images with zero detections are handled correctly in DDP."""
+    setup_ddp(rank, NUM_PROCESSES)
+
+    # Create data where some images have no detections
+    preds = [
+        {"boxes": torch.empty(0, 4), "scores": torch.empty(0), "labels": torch.empty(0, dtype=torch.long)},
+        {"boxes": torch.rand(2, 4) * 100, "scores": torch.rand(2), "labels": torch.randint(0, 5, (2,))},
+    ]
+    targets = [
+        {"boxes": torch.empty(0, 4), "labels": torch.empty(0, dtype=torch.long)},
+        {"boxes": torch.rand(2, 4) * 100, "labels": torch.randint(0, 5, (2,))},
+    ]
+
+    metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools")
+    metric.update(preds, targets)
+    result = metric.compute()
+
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "map" in result, f"Expected 'map' key in result, got {result.keys()}"
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_map_empty_images_ddp():
+    """Test that images with zero detections are handled correctly in DDP."""
+    pytest.pool.map(_test_map_empty_images, range(NUM_PROCESSES))
+
+
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+def test_map_compute_without_update():
+    """Test that compute() without any update() calls works correctly."""
+    metric = MeanAveragePrecision(iou_type="bbox", backend="pycocotools")
+    result = metric.compute()
+
+    # Should return valid dict with -1 values indicating no data
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "map" in result, f"Expected 'map' key in result, got {result.keys()}"
+
+
+@pytest.mark.skipif(not _PYCOCOTOOLS_AVAILABLE, reason="test requires pycocotools")
+def test_map_compute_without_update_segm():
+    """Test that compute() without any update() calls works correctly for segm."""
+    metric = MeanAveragePrecision(iou_type="segm", backend="pycocotools")
+    result = metric.compute()
+
+    # Should return valid dict with -1 values indicating no data
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert "map" in result, f"Expected 'map' key in result, got {result.keys()}"

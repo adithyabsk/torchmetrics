@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections.abc import Sequence
-from typing import Any, Callable, ClassVar, List, Optional, Union
+from typing import Any, Callable, ClassVar, List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -317,19 +317,51 @@ class MeanAveragePrecision(Metric):
     plot_lower_bound: float = 0.0
     plot_upper_bound: float = 1.0
 
-    detection_box: List[Tensor]
-    detection_mask: List[Tensor]
-    detection_scores: List[Tensor]
-    detection_labels: List[Tensor]
-    groundtruth_box: List[Tensor]
-    groundtruth_mask: List[Tensor]
-    groundtruth_labels: List[Tensor]
-    groundtruth_crowds: List[Tensor]
-    groundtruth_area: List[Tensor]
+    # --- DDP Sync Strategy ---
+    # States use "indexed tensors" with image ID in column 0 for efficient distributed sync.
+    # This enables O(1) all_gather ops instead of O(N) per-image gathers, and supports unequal
+    # image counts per rank (common with drop_last=False). During _sync_dist, img_idx is offset
+    # by cumulative image counts from prior ranks.
+    #
+    # Boxes/labels/scores: [N, 2+] tensors where col 0 = img_idx.
+    # Masks (RLE): Two tensors - mask_rle (flat uint8 bytes) + mask_meta (offsets/lengths).
+    #   During sync, img_idx is offset by prior ranks' image counts, and start_offset by
+    #   prior ranks' RLE byte counts, so slicing works correctly after concatenation.
+
+    # Indexed tensor states: col 0 is image index, remaining cols are data
+    detection_box: Tensor  # [N, 5]: img_idx, x, y, w, h (xywh format after box_convert)
+    detection_scores: Tensor  # [N, 2]: img_idx, score
+    detection_labels: Tensor  # [N, 2]: img_idx, label
+    groundtruth_box: Tensor  # [N, 5]: img_idx, x, y, w, h
+    groundtruth_labels: Tensor  # [N, 2]: img_idx, label
+    groundtruth_crowds: Tensor  # [N, 2]: img_idx, iscrowd
+    groundtruth_area: Tensor  # [N, 2]: img_idx, area
+    _num_images: Tensor  # image count for distributed index offset
+
+    # Indexed tensor states for masks (RLE-encoded)
+    # mask_rle: 1D tensor of all RLE bytes concatenated (dtype=uint8)
+    # mask_meta: [N, 6] where cols are (img_idx, mask_idx_within_img, size_h, size_w, start_offset, length)
+    detection_mask_rle: Tensor
+    detection_mask_meta: Tensor
+    groundtruth_mask_rle: Tensor
+    groundtruth_mask_meta: Tensor
+
+    # Internal list accumulators for O(1) update() calls (not metric states)
+    _detection_box_list: List[Tensor]
+    _detection_scores_list: List[Tensor]
+    _detection_labels_list: List[Tensor]
+    _groundtruth_box_list: List[Tensor]
+    _groundtruth_labels_list: List[Tensor]
+    _groundtruth_crowds_list: List[Tensor]
+    _groundtruth_area_list: List[Tensor]
+    _detection_mask_rle_list: List[Tensor]
+    _detection_mask_meta_list: List[Tensor]
+    _groundtruth_mask_rle_list: List[Tensor]
+    _groundtruth_mask_meta_list: List[Tensor]
 
     warn_on_many_detections: bool = True
 
-    __jit_unused_properties__: ClassVar[list[str]] = [
+    __jit_unused_properties__: ClassVar[List[str]] = [
         "is_differentiable",
         "higher_is_better",
         "plot_lower_bound",
@@ -344,10 +376,10 @@ class MeanAveragePrecision(Metric):
     def __init__(
         self,
         box_format: Literal["xyxy", "xywh", "cxcywh"] = "xyxy",
-        iou_type: Union[Literal["bbox", "segm"], tuple[Literal["bbox", "segm"], ...]] = "bbox",
-        iou_thresholds: Optional[list[float]] = None,
-        rec_thresholds: Optional[list[float]] = None,
-        max_detection_thresholds: Optional[list[int]] = None,
+        iou_type: Union[Literal["bbox", "segm"], Tuple[Literal["bbox", "segm"], ...]] = "bbox",
+        iou_thresholds: Optional[List[float]] = None,
+        rec_thresholds: Optional[List[float]] = None,
+        max_detection_thresholds: Optional[List[int]] = None,
         class_metrics: bool = False,
         extended_summary: bool = False,
         average: Literal["macro", "micro"] = "macro",
@@ -414,15 +446,209 @@ class MeanAveragePrecision(Metric):
 
         self._coco_backend = CocoBackend(backend)
 
-        self.add_state("detection_box", default=[], dist_reduce_fx=None)
-        self.add_state("detection_mask", default=[], dist_reduce_fx=None)
-        self.add_state("detection_scores", default=[], dist_reduce_fx=None)
-        self.add_state("detection_labels", default=[], dist_reduce_fx=None)
-        self.add_state("groundtruth_box", default=[], dist_reduce_fx=None)
-        self.add_state("groundtruth_mask", default=[], dist_reduce_fx=None)
-        self.add_state("groundtruth_labels", default=[], dist_reduce_fx=None)
-        self.add_state("groundtruth_crowds", default=[], dist_reduce_fx=None)
-        self.add_state("groundtruth_area", default=[], dist_reduce_fx=None)
+        # Indexed tensor states: col 0 = image index, enables efficient dist sync via cat
+        self.add_state("detection_box", default=torch.empty(0, 5), dist_reduce_fx="cat")
+        self.add_state("detection_scores", default=torch.empty(0, 2), dist_reduce_fx="cat")
+        self.add_state("detection_labels", default=torch.empty(0, 2), dist_reduce_fx="cat")
+        self.add_state("groundtruth_box", default=torch.empty(0, 5), dist_reduce_fx="cat")
+        self.add_state("groundtruth_labels", default=torch.empty(0, 2), dist_reduce_fx="cat")
+        self.add_state("groundtruth_crowds", default=torch.empty(0, 2), dist_reduce_fx="cat")
+        self.add_state("groundtruth_area", default=torch.empty(0, 2), dist_reduce_fx="cat")
+        self.add_state("_num_images", default=torch.tensor(0, dtype=torch.long), dist_reduce_fx="sum")
+
+        # Indexed tensor states for masks (RLE-encoded)
+        # mask_rle: 1D tensor of all RLE bytes concatenated (dtype=uint8), dist_reduce_fx="cat"
+        # mask_meta: [N, 6] where cols are (img_idx, mask_idx, size_h, size_w, start_offset, length)
+        self.add_state("detection_mask_rle", default=torch.empty(0, dtype=torch.uint8), dist_reduce_fx="cat")
+        self.add_state("detection_mask_meta", default=torch.empty(0, 6, dtype=torch.long), dist_reduce_fx="cat")
+        self.add_state("groundtruth_mask_rle", default=torch.empty(0, dtype=torch.uint8), dist_reduce_fx="cat")
+        self.add_state("groundtruth_mask_meta", default=torch.empty(0, 6, dtype=torch.long), dist_reduce_fx="cat")
+
+        # Internal list accumulators for O(1) update() calls. These are concatenated into
+        # the tensor states once in _finalize_lists() before compute/sync.
+        self._init_list_accumulators()
+
+    def _init_list_accumulators(self) -> None:
+        """Initialize internal list accumulators for efficient update() calls."""
+        self._detection_box_list: List[Tensor] = []
+        self._detection_scores_list: List[Tensor] = []
+        self._detection_labels_list: List[Tensor] = []
+        self._groundtruth_box_list: List[Tensor] = []
+        self._groundtruth_labels_list: List[Tensor] = []
+        self._groundtruth_crowds_list: List[Tensor] = []
+        self._groundtruth_area_list: List[Tensor] = []
+        self._detection_mask_rle_list: List[Tensor] = []
+        self._detection_mask_meta_list: List[Tensor] = []
+        self._groundtruth_mask_rle_list: List[Tensor] = []
+        self._groundtruth_mask_meta_list: List[Tensor] = []
+
+    def _finalize_lists(self) -> None:
+        """Concatenate list accumulators into tensor states.
+
+        This is called once before compute() or _sync_dist() to convert the O(1) list
+        appends into the final tensor format. This avoids O(N²) memory from repeated
+        torch.cat() calls in update().
+        """
+        # Map state attributes to their corresponding list accumulators
+        state_list_pairs = [
+            ("detection_box", "_detection_box_list"),
+            ("detection_scores", "_detection_scores_list"),
+            ("detection_labels", "_detection_labels_list"),
+            ("groundtruth_box", "_groundtruth_box_list"),
+            ("groundtruth_labels", "_groundtruth_labels_list"),
+            ("groundtruth_crowds", "_groundtruth_crowds_list"),
+            ("groundtruth_area", "_groundtruth_area_list"),
+            ("detection_mask_rle", "_detection_mask_rle_list"),
+            ("detection_mask_meta", "_detection_mask_meta_list"),
+            ("groundtruth_mask_rle", "_groundtruth_mask_rle_list"),
+            ("groundtruth_mask_meta", "_groundtruth_mask_meta_list"),
+        ]
+
+        for state_attr, list_attr in state_list_pairs:
+            pending = getattr(self, list_attr)
+            if pending:
+                current = getattr(self, state_attr)
+                setattr(self, state_attr, torch.cat([current.to(pending[0].device)] + pending, dim=0))
+                setattr(self, list_attr, [])
+
+    def _indexed_tensor_to_list(self, indexed_tensor: Tensor, num_images: int) -> List[Tensor]:
+        """Convert an indexed tensor back to a list of tensors per image.
+
+        Uses argsort-based grouping for O(N log N) complexity instead of O(N * num_images)
+        from iterating with boolean masks.
+
+        Args:
+            indexed_tensor: Tensor with shape [N, D] where first column is image index
+            num_images: Total number of images
+
+        Returns:
+            List of tensors, one per image, containing the data columns (without image index).
+
+        """
+        if indexed_tensor.numel() == 0:
+            # Handle empty tensor case - preserve correct shape for downstream code
+            # indexed_tensor has shape [0, D], so data columns would be [0, D-1]
+            num_data_cols = indexed_tensor.shape[1] - 1 if indexed_tensor.dim() == 2 else 0
+            if num_data_cols == 1:
+                # Single data column -> return 1D empty tensors
+                return [torch.empty(0, dtype=indexed_tensor.dtype, device=indexed_tensor.device)
+                        for _ in range(num_images)]
+            # Multiple data columns -> return 2D empty tensors with correct shape
+            return [torch.empty(0, num_data_cols, dtype=indexed_tensor.dtype, device=indexed_tensor.device)
+                    for _ in range(num_images)]
+
+        img_indices = indexed_tensor[:, 0].long()
+        data = indexed_tensor[:, 1:]
+        if data.shape[1] == 1:
+            data = data.squeeze(1)
+
+        # Sort by image index for efficient grouping
+        sort_order = torch.argsort(img_indices)
+        sorted_indices = img_indices[sort_order]
+        sorted_data = data[sort_order] if data.dim() == 1 else data[sort_order, :]
+
+        # Count elements per image using bincount (O(N))
+        counts = torch.bincount(sorted_indices, minlength=num_images)
+
+        # Split sorted data by counts
+        result: List[Tensor] = []
+        start = 0
+        for count in counts.tolist():
+            end = start + count
+            if data.dim() == 1:
+                result.append(sorted_data[start:end])
+            else:
+                result.append(sorted_data[start:end])
+            start = end
+
+        return result
+
+    def _masks_to_indexed_tensors(
+        self, masks: Optional[tuple], img_idx: int, current_rle_length: int
+    ) -> Tuple[Tensor, Tensor]:
+        """Convert RLE mask tuples to indexed tensors for efficient distributed sync.
+
+        Args:
+            masks: Tuple of (size, counts) pairs where size is (h, w) and counts is RLE bytes,
+                or None/empty tuple if no masks.
+            img_idx: Image index for this set of masks.
+            current_rle_length: Current length of the RLE tensor being appended to.
+
+        Returns:
+            Tuple of (rle_tensor, meta_tensor) where:
+                - rle_tensor: 1D uint8 tensor of concatenated RLE bytes
+                - meta_tensor: [N, 6] long tensor with cols (img_idx, mask_idx, size_h, size_w, start_offset, length)
+
+        """
+        if not masks:
+            return torch.empty(0, dtype=torch.uint8), torch.empty(0, 6, dtype=torch.long)
+
+        all_bytes = []
+        meta_rows = []
+        current_offset = current_rle_length
+
+        for mask_idx, (size, counts) in enumerate(masks):
+            # counts is bytes object from pycocotools RLE encoding.
+            # pycocotools uses latin-1 (ISO-8859-1) encoding for RLE 'counts' field because it's
+            # a binary-safe single-byte encoding that preserves all byte values 0-255.
+            # When counts comes from JSON (string), we encode it back to bytes using latin-1.
+            rle_bytes = list(counts) if isinstance(counts, bytes) else list(counts.encode("latin-1"))
+            length = len(rle_bytes)
+
+            all_bytes.extend(rle_bytes)
+            meta_rows.append([img_idx, mask_idx, size[0], size[1], current_offset, length])
+            current_offset += length
+
+        rle_tensor = torch.tensor(all_bytes, dtype=torch.uint8)
+        meta_tensor = torch.tensor(meta_rows, dtype=torch.long)
+
+        return rle_tensor, meta_tensor
+
+    def _reconstruct_masks_from_tensors(self, rle_tensor: Tensor, meta_tensor: Tensor, num_images: int) -> List[tuple]:
+        """Reconstruct mask tuples from indexed tensors.
+
+        Args:
+            rle_tensor: 1D uint8 tensor of concatenated RLE bytes.
+            meta_tensor: [N, 6] tensor with cols (img_idx, mask_idx, size_h, size_w, start_offset, length).
+            num_images: Total number of images.
+
+        Returns:
+            List of tuples, one per image. Each tuple contains (size, counts) pairs for that image's masks.
+
+        """
+        if meta_tensor.numel() == 0:
+            return [() for _ in range(num_images)]
+
+        result: List[tuple] = []
+        rle_bytes = rle_tensor.cpu().numpy().tobytes()
+        meta = meta_tensor.cpu().numpy()
+
+        for img_idx in range(num_images):
+            img_mask = meta[:, 0] == img_idx
+            img_meta = meta[img_mask]
+
+            if len(img_meta) == 0:
+                result.append(())
+                continue
+
+            # Sort by mask_idx within image to maintain order
+            sort_order = img_meta[:, 1].argsort()
+            img_meta = img_meta[sort_order]
+
+            masks = []
+            for row in img_meta:
+                _, _, size_h, size_w, start_offset, length = row
+                # Bounds check to prevent corruption from invalid offsets
+                if start_offset < 0 or start_offset + length > len(rle_bytes):
+                    raise ValueError(
+                        f"Invalid RLE slice: offset={start_offset}, length={length}, total={len(rle_bytes)}"
+                    )
+                mask_bytes = rle_bytes[start_offset : start_offset + length]
+                masks.append(((int(size_h), int(size_w)), mask_bytes))
+
+            result.append(tuple(masks))
+
+        return result
 
     def tm_to_coco(self, name: str = "tm_map_input") -> None:
         """Utility function for converting the input for this metric to coco format and saving it to a json file.
@@ -455,16 +681,43 @@ class MeanAveragePrecision(Metric):
             >>> metric.tm_to_coco("tm_map_input")
 
         """
+        num_images = int(self._num_images.item())
+
+        # Convert indexed tensors back to lists for COCO backend
+        groundtruth_labels_list = [t.long() for t in self._indexed_tensor_to_list(self.groundtruth_labels, num_images)]
+        groundtruth_box_list = (
+            self._indexed_tensor_to_list(self.groundtruth_box, num_images) if "bbox" in self.iou_type else []
+        )
+        groundtruth_crowds_list = self._indexed_tensor_to_list(self.groundtruth_crowds, num_images)
+        groundtruth_area_list = self._indexed_tensor_to_list(self.groundtruth_area, num_images)
+        detection_labels_list = [t.long() for t in self._indexed_tensor_to_list(self.detection_labels, num_images)]
+        detection_box_list = (
+            self._indexed_tensor_to_list(self.detection_box, num_images) if "bbox" in self.iou_type else []
+        )
+        detection_scores_list = self._indexed_tensor_to_list(self.detection_scores, num_images)
+
+        # Convert masks from indexed tensors back to lists for COCO backend
+        groundtruth_mask_list = (
+            self._reconstruct_masks_from_tensors(self.groundtruth_mask_rle, self.groundtruth_mask_meta, num_images)
+            if "segm" in self.iou_type
+            else []
+        )
+        detection_mask_list = (
+            self._reconstruct_masks_from_tensors(self.detection_mask_rle, self.detection_mask_meta, num_images)
+            if "segm" in self.iou_type
+            else []
+        )
+
         self._coco_backend.tm_to_coco(
-            self.groundtruth_labels,
-            self.groundtruth_box,
-            self.groundtruth_mask,
-            self.groundtruth_crowds,
-            self.groundtruth_area,
-            self.detection_labels,
-            self.detection_box,
-            self.detection_mask,
-            self.detection_scores,
+            groundtruth_labels_list,
+            groundtruth_box_list,
+            groundtruth_mask_list,
+            groundtruth_crowds_list,
+            groundtruth_area_list,
+            detection_labels_list,
+            detection_box_list,
+            detection_mask_list,
+            detection_scores_list,
             name,
             self.iou_type,
         )
@@ -473,9 +726,9 @@ class MeanAveragePrecision(Metric):
         self,
         coco_preds: str,
         coco_target: str,
-        iou_type: Union[Literal["bbox", "segm"], tuple[Literal["bbox", "segm"], ...]] = ("bbox",),
+        iou_type: Union[Literal["bbox", "segm"], Tuple[Literal["bbox", "segm"], ...]] = ("bbox",),
         backend: Literal["pycocotools", "faster_coco_eval"] = "pycocotools",
-    ) -> tuple[list[dict[str, Tensor]], list[dict[str, Tensor]]]:
+    ) -> Tuple[List[dict[str, Tensor]], List[dict[str, Tensor]]]:
         """Utility function for converting .json coco format files to the input format of this metric.
 
         The function accepts a file for the predictions and a file for the target in coco format and converts them to
@@ -529,7 +782,14 @@ class MeanAveragePrecision(Metric):
         """
         _input_validator(preds, target, iou_type=self.iou_type)
 
-        for item in preds:
+        img_idx_offset = self._num_images.item()
+
+        # Track current RLE lengths for mask offset calculation (includes pending list items)
+        det_rle_len = self.detection_mask_rle.numel() + sum(t.numel() for t in self._detection_mask_rle_list)
+        gt_rle_len = self.groundtruth_mask_rle.numel() + sum(t.numel() for t in self._groundtruth_mask_rle_list)
+
+        for i, item in enumerate(preds):
+            img_idx = img_idx_offset + i
             bbox_detection, mask_detection = _get_safe_item_values(
                 iou_type=self.iou_type,
                 box_format=self.box_format,
@@ -538,14 +798,35 @@ class MeanAveragePrecision(Metric):
                 item=item,
                 warn=self.warn_on_many_detections,
             )
-            if bbox_detection is not None:
-                self.detection_box.append(bbox_detection)
-            if mask_detection is not None:
-                self.detection_mask.append(mask_detection)  # type: ignore[arg-type]
-            self.detection_labels.append(item["labels"])
-            self.detection_scores.append(item["scores"])
+            if bbox_detection is not None and bbox_detection.numel() > 0:
+                n = bbox_detection.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=bbox_detection.dtype, device=bbox_detection.device)
+                indexed_boxes = torch.cat([img_idx_col, bbox_detection], dim=1)
+                self._detection_box_list.append(indexed_boxes)
+            if "segm" in self.iou_type and mask_detection is not None and len(mask_detection) > 0:
+                # Convert RLE mask tuples to indexed tensors
+                rle_tensor, meta_tensor = self._masks_to_indexed_tensors(mask_detection, img_idx, det_rle_len)
+                if rle_tensor.numel() > 0:
+                    self._detection_mask_rle_list.append(rle_tensor)
+                    self._detection_mask_meta_list.append(meta_tensor)
+                    det_rle_len += rle_tensor.numel()
 
-        for item in target:
+            labels = item["labels"]
+            if labels.numel() > 0:
+                n = labels.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=labels.dtype, device=labels.device)
+                indexed_labels = torch.cat([img_idx_col, labels.unsqueeze(1)], dim=1)
+                self._detection_labels_list.append(indexed_labels.to(self.detection_labels.dtype))
+
+            scores = item["scores"]
+            if scores.numel() > 0:
+                n = scores.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=scores.dtype, device=scores.device)
+                indexed_scores = torch.cat([img_idx_col, scores.unsqueeze(1)], dim=1)
+                self._detection_scores_list.append(indexed_scores)
+
+        for i, item in enumerate(target):
+            img_idx = img_idx_offset + i
             bbox_groundtruth, mask_groundtruth = _get_safe_item_values(
                 self.iou_type,
                 self.box_format,
@@ -553,27 +834,85 @@ class MeanAveragePrecision(Metric):
                 self._coco_backend,
                 item,
             )
-            if bbox_groundtruth is not None:
-                self.groundtruth_box.append(bbox_groundtruth)
-            if mask_groundtruth is not None:
-                self.groundtruth_mask.append(mask_groundtruth)  # type: ignore[arg-type]
-            self.groundtruth_labels.append(item["labels"])
-            self.groundtruth_crowds.append(item.get("iscrowd", torch.zeros_like(item["labels"])))
-            self.groundtruth_area.append(item.get("area", torch.zeros_like(item["labels"])))
+            if bbox_groundtruth is not None and bbox_groundtruth.numel() > 0:
+                n = bbox_groundtruth.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=bbox_groundtruth.dtype, device=bbox_groundtruth.device)
+                indexed_boxes = torch.cat([img_idx_col, bbox_groundtruth], dim=1)
+                self._groundtruth_box_list.append(indexed_boxes)
+            if "segm" in self.iou_type and mask_groundtruth is not None and len(mask_groundtruth) > 0:
+                # Convert RLE mask tuples to indexed tensors
+                rle_tensor, meta_tensor = self._masks_to_indexed_tensors(mask_groundtruth, img_idx, gt_rle_len)
+                if rle_tensor.numel() > 0:
+                    self._groundtruth_mask_rle_list.append(rle_tensor)
+                    self._groundtruth_mask_meta_list.append(meta_tensor)
+                    gt_rle_len += rle_tensor.numel()
+
+            labels = item["labels"]
+            if labels.numel() > 0:
+                n = labels.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=labels.dtype, device=labels.device)
+                indexed_labels = torch.cat([img_idx_col, labels.unsqueeze(1)], dim=1).to(self.groundtruth_labels.dtype)
+                self._groundtruth_labels_list.append(indexed_labels)
+
+            crowds = item.get("iscrowd", torch.zeros_like(item["labels"]))
+            if crowds.numel() > 0:
+                n = crowds.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=crowds.dtype, device=crowds.device)
+                indexed_crowds = torch.cat([img_idx_col, crowds.unsqueeze(1)], dim=1).to(self.groundtruth_crowds.dtype)
+                self._groundtruth_crowds_list.append(indexed_crowds)
+
+            area = item.get("area", torch.zeros_like(item["labels"], dtype=torch.float))
+            if area.numel() > 0:
+                n = area.shape[0]
+                img_idx_col = torch.full((n, 1), img_idx, dtype=area.dtype, device=area.device)
+                indexed_area = torch.cat([img_idx_col, area.unsqueeze(1)], dim=1)
+                self._groundtruth_area_list.append(indexed_area)
+
+        # Update image counter
+        self._num_images += len(preds)
 
     def compute(self) -> dict:
         """Computes the metric."""
+        # Finalize list accumulators into tensor states before computing
+        self._finalize_lists()
+        num_images = int(self._num_images.item())
+
+        # Convert indexed tensors back to lists for COCO backend
+        groundtruth_labels_list = [t.long() for t in self._indexed_tensor_to_list(self.groundtruth_labels, num_images)]
+        groundtruth_box_list = (
+            self._indexed_tensor_to_list(self.groundtruth_box, num_images) if "bbox" in self.iou_type else []
+        )
+        groundtruth_crowds_list = self._indexed_tensor_to_list(self.groundtruth_crowds, num_images)
+        groundtruth_area_list = self._indexed_tensor_to_list(self.groundtruth_area, num_images)
+        detection_labels_list = [t.long() for t in self._indexed_tensor_to_list(self.detection_labels, num_images)]
+        detection_box_list = (
+            self._indexed_tensor_to_list(self.detection_box, num_images) if "bbox" in self.iou_type else []
+        )
+        detection_scores_list = self._indexed_tensor_to_list(self.detection_scores, num_images)
+
+        # Reconstruct mask tuples from indexed tensors
+        groundtruth_mask_list = (
+            self._reconstruct_masks_from_tensors(self.groundtruth_mask_rle, self.groundtruth_mask_meta, num_images)
+            if "segm" in self.iou_type
+            else []
+        )
+        detection_mask_list = (
+            self._reconstruct_masks_from_tensors(self.detection_mask_rle, self.detection_mask_meta, num_images)
+            if "segm" in self.iou_type
+            else []
+        )
+
         return _calculate_map_with_coco(
             self._coco_backend,
-            self.groundtruth_labels,
-            self.groundtruth_box,
-            self.groundtruth_mask,
-            self.groundtruth_crowds,
-            self.groundtruth_area,
-            self.detection_labels,
-            self.detection_box,
-            self.detection_mask,
-            self.detection_scores,
+            groundtruth_labels_list,
+            groundtruth_box_list,
+            groundtruth_mask_list,
+            groundtruth_crowds_list,
+            groundtruth_area_list,
+            detection_labels_list,
+            detection_box_list,
+            detection_mask_list,
+            detection_scores_list,
             self.iou_type,
             self.average,
             self.iou_thresholds,
@@ -646,44 +985,226 @@ class MeanAveragePrecision(Metric):
     # specialized synchronization and apply functions for this metric
     # --------------------
 
-    def _apply(self, fn: Callable) -> torch.nn.Module:  # type: ignore[override]
-        """Custom apply function.
+    def reset(self) -> None:
+        """Reset metric state and internal list accumulators."""
+        super().reset()
+        self._init_list_accumulators()
 
-        Excludes the detections and groundtruths from the casting when the iou_type is set to `segm` as the state is
-        no longer a tensor but a tuple.
+    def _apply(self, fn: Callable) -> torch.nn.Module:  # type: ignore[override]
+        """Custom apply function."""
+        return super()._apply(fn)
+
+    def sync(
+        self,
+        dist_sync_fn: Optional[Callable] = None,
+        process_group: Optional[Any] = None,
+        should_sync: bool = True,
+        distributed_available: Optional[Callable] = None,
+    ) -> None:
+        """Sync metric state across processes.
+
+        Finalizes list accumulators before sync so that the base class cache captures
+        the full state. This ensures unsync() correctly restores the pre-sync state.
 
         """
-        return super()._apply(fn, exclude_state=("detection_mask", "groundtruth_mask"))
+        # Finalize list accumulators BEFORE the base class caches state.
+        # This is critical: the base class caches state before calling _sync_dist,
+        # so we need to ensure tensor states contain all data before caching.
+        self._finalize_lists()
+        super().sync(
+            dist_sync_fn=dist_sync_fn,
+            process_group=process_group,
+            should_sync=should_sync,
+            distributed_available=distributed_available,
+        )
 
     def _sync_dist(self, dist_sync_fn: Optional[Callable] = None, process_group: Optional[Any] = None) -> None:
         """Custom sync function.
 
-        For the iou_type `segm` the detections and groundtruths are no longer tensors but tuples. Therefore, we need
-        to gather the list of tuples and then convert it back to a list of tuples.
+        Manually gathers indexed tensors (which have variable sizes per rank) and concatenates them.
+        The base class _sync_dist would try to torch.stack gathered tensors, which fails when
+        ranks have different numbers of detections.
 
         """
-        super()._sync_dist(dist_sync_fn=dist_sync_fn, process_group=process_group)  # type: ignore[arg-type]
+        # Finalize list accumulators into tensor states before syncing.
+        # This is typically already called by sync(), but we keep it here for safety
+        # in case _sync_dist is called directly.
+        self._finalize_lists()
 
+        world_size = dist.get_world_size(group=process_group)
+        if world_size <= 1:
+            return
+
+        # Gather image counts from all ranks to compute offsets
+        local_count = self._num_images.clone()
+        counts_list = [torch.zeros_like(local_count) for _ in range(world_size)]
+        dist.all_gather(counts_list, local_count, group=process_group)
+        counts_values = [c.item() for c in counts_list]
+
+        rank = dist.get_rank(group=process_group)
+        img_offset = sum(counts_values[:rank])
+
+        # Offset image indices before gather so they're globally unique after cat
+        if img_offset > 0:
+            for attr in (
+                "detection_box",
+                "detection_scores",
+                "detection_labels",
+                "groundtruth_box",
+                "groundtruth_labels",
+                "groundtruth_crowds",
+                "groundtruth_area",
+            ):
+                tensor = getattr(self, attr)
+                if tensor.numel() > 0:
+                    # motivation: if sync is called multiple times (sync / unsync),
+                    # we need to clone the tensor before modifying it to avoid
+                    # in-place changes
+                    tensor = tensor.clone()
+                    tensor[:, 0] += img_offset
+                    setattr(self, attr, tensor)
+
+        # Manually gather and cat indexed tensors (base class would try torch.stack which fails)
+        for attr in (
+            "detection_box",
+            "detection_scores",
+            "detection_labels",
+            "groundtruth_box",
+            "groundtruth_labels",
+            "groundtruth_crowds",
+            "groundtruth_area",
+        ):
+            tensor = getattr(self, attr)
+            num_cols = tensor.shape[1]
+
+            # Gather sizes first to determine max size for padding
+            local_size = torch.tensor([tensor.shape[0]], device=tensor.device, dtype=torch.long)
+            sizes_list = [torch.zeros_like(local_size) for _ in range(world_size)]
+            dist.all_gather(sizes_list, local_size, group=process_group)
+            sizes = [s.item() for s in sizes_list]
+            max_size = max(sizes) if sizes else 0
+
+            if max_size > 0:
+                # Pad tensor to max_size (all_gather requires equal sizes)
+                padded = torch.zeros(max_size, num_cols, device=tensor.device, dtype=tensor.dtype)
+                if tensor.shape[0] > 0:
+                    padded[: tensor.shape[0]] = tensor
+
+                # Gather padded tensors
+                gathered = [torch.zeros_like(padded) for _ in range(world_size)]
+                dist.all_gather(gathered, padded, group=process_group)
+
+                # Slice to original sizes and concatenate
+                sliced = [gathered[i][: sizes[i]] for i in range(world_size)]
+                setattr(self, attr, torch.cat(sliced, dim=0))
+
+        # Sum _num_images across ranks
+        dist.all_reduce(self._num_images, op=dist.ReduceOp.SUM, group=process_group)
+
+        # Sync mask tensors for segm
         if "segm" in self.iou_type:
-            self.detection_mask = self._gather_tuple_list(self.detection_mask, process_group)  # type: ignore[arg-type]
-            self.groundtruth_mask = self._gather_tuple_list(self.groundtruth_mask, process_group)  # type: ignore[arg-type]
+            self.detection_mask_rle, self.detection_mask_meta = self._gather_and_sync_mask_tensors(
+                self.detection_mask_rle,
+                self.detection_mask_meta,
+                img_offset,
+                world_size,
+                process_group,
+                self.device,
+            )
+            self.groundtruth_mask_rle, self.groundtruth_mask_meta = self._gather_and_sync_mask_tensors(
+                self.groundtruth_mask_rle,
+                self.groundtruth_mask_meta,
+                img_offset,
+                world_size,
+                process_group,
+                self.device,
+            )
 
     @staticmethod
-    def _gather_tuple_list(list_to_gather: list[tuple], process_group: Optional[Any] = None) -> list[Any]:
-        """Gather a list of tuples over multiple devices.
+    def _gather_and_sync_mask_tensors(
+        rle_tensor: Tensor,
+        meta_tensor: Tensor,
+        img_offset: int,
+        world_size: int,
+        process_group: Optional[Any] = None,
+        device: Optional[torch.device] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Gather and sync mask RLE and meta tensors across ranks.
+
+        Handles offsetting of:
+        - img_idx column (column 0 of meta tensor) by cumulative image counts
+        - start_offset column (column 4 of meta tensor) by cumulative RLE byte counts
 
         Args:
-            list_to_gather: input list of tuples that should be gathered across devices
-            process_group: process group to gather the list of tuples
+            rle_tensor: 1D uint8 tensor of RLE bytes for this rank.
+            meta_tensor: [N, 6] tensor with mask metadata for this rank.
+            img_offset: Image index offset for this rank (already applied to other tensors).
+            world_size: Number of distributed processes.
+            process_group: Process group for distributed operations.
+            device: Device to use for tensor allocations (required for NCCL backend).
 
         Returns:
-            list of tuples gathered across devices
+            Tuple of (synced_rle_tensor, synced_meta_tensor) after gathering from all ranks.
 
         """
-        world_size = dist.get_world_size(group=process_group)
-        dist.barrier(group=process_group)
+        rank = dist.get_rank(group=process_group)
 
-        list_gathered = [None for _ in range(world_size)]
-        dist.all_gather_object(list_gathered, list_to_gather, group=process_group)
+        # Determine device: use explicit device, fall back to tensor device
+        if device is None:
+            device = rle_tensor.device
 
-        return [list_gathered[rank][idx] for idx in range(len(list_gathered[0])) for rank in range(world_size)]  # type: ignore[arg-type,index]
+        # Move tensors to correct device if needed
+        if rle_tensor.device != device:
+            rle_tensor = rle_tensor.to(device)
+        if meta_tensor.device != device:
+            meta_tensor = meta_tensor.to(device)
+
+        # Gather RLE sizes to compute byte offsets
+        local_rle_size = torch.tensor([rle_tensor.numel()], device=device, dtype=torch.long)
+        rle_sizes_list = [torch.zeros_like(local_rle_size) for _ in range(world_size)]
+        dist.all_gather(rle_sizes_list, local_rle_size, group=process_group)
+        rle_sizes = [s.item() for s in rle_sizes_list]
+        rle_offset = sum(rle_sizes[:rank])
+
+        # Clone meta tensor to avoid mutating the original before gather
+        meta_tensor = meta_tensor.clone()
+
+        # Offset meta tensor: img_idx (col 0) and start_offset (col 4)
+        if meta_tensor.numel() > 0:
+            if img_offset > 0:
+                meta_tensor[:, 0] += img_offset
+            if rle_offset > 0:
+                meta_tensor[:, 4] += rle_offset
+
+        # Gather RLE tensor (1D uint8)
+        max_rle_size = max(rle_sizes) if rle_sizes else 0
+        if max_rle_size > 0:
+            padded_rle = torch.zeros(max_rle_size, device=device, dtype=rle_tensor.dtype)
+            if rle_tensor.numel() > 0:
+                padded_rle[: rle_tensor.numel()] = rle_tensor
+
+            gathered_rle = [torch.zeros_like(padded_rle) for _ in range(world_size)]
+            dist.all_gather(gathered_rle, padded_rle, group=process_group)
+
+            sliced_rle = [gathered_rle[i][: rle_sizes[i]] for i in range(world_size)]
+            rle_tensor = torch.cat(sliced_rle, dim=0)
+
+        # Gather meta tensor ([N, 6])
+        local_meta_size = torch.tensor([meta_tensor.shape[0]], device=device, dtype=torch.long)
+        meta_sizes_list = [torch.zeros_like(local_meta_size) for _ in range(world_size)]
+        dist.all_gather(meta_sizes_list, local_meta_size, group=process_group)
+        meta_sizes = [s.item() for s in meta_sizes_list]
+        max_meta_size = max(meta_sizes) if meta_sizes else 0
+
+        if max_meta_size > 0:
+            padded_meta = torch.zeros(max_meta_size, 6, device=device, dtype=meta_tensor.dtype)
+            if meta_tensor.shape[0] > 0:
+                padded_meta[: meta_tensor.shape[0]] = meta_tensor
+
+            gathered_meta = [torch.zeros_like(padded_meta) for _ in range(world_size)]
+            dist.all_gather(gathered_meta, padded_meta, group=process_group)
+
+            sliced_meta = [gathered_meta[i][: meta_sizes[i]] for i in range(world_size)]
+            meta_tensor = torch.cat(sliced_meta, dim=0)
+
+        return rle_tensor, meta_tensor

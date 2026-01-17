@@ -53,6 +53,9 @@ def test_error_on_wrong_input():
     with pytest.raises(ValueError, match="Expected keyword argument `compute_with_cache` to be a `bool` but got.*"):
         DummyMetric(compute_with_cache=None)
 
+    with pytest.raises(ValueError, match="Expected keyword argument `sync_list_length_check` to be a `bool` but got.*"):
+        DummyMetric(sync_list_length_check=None)
+
     with pytest.raises(ValueError, match="Unexpected keyword arguments: `foo`"):
         DummyMetric(foo=True)
 
