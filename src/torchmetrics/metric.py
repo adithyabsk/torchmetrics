@@ -81,6 +81,9 @@ class Metric(Module, ABC):
                 If metric state should synchronize when ``compute`` is called. Default is ``True``.
             - **compute_with_cache**:
                 If results from ``compute`` should be cached. Default is ``True``.
+            - **sync_list_length_check**:
+                If ``True``, validates that list state lengths match across ranks before syncing to prevent
+                distributed hangs. This incurs an extra all_gather operation. Default is ``True``.
 
     """
 
@@ -147,6 +150,12 @@ class Metric(Module, ABC):
         if not isinstance(self.compute_with_cache, bool):
             raise ValueError(
                 f"Expected keyword argument `compute_with_cache` to be a `bool` but got {self.compute_with_cache}"
+            )
+        self.sync_list_length_check = kwargs.pop("sync_list_length_check", True)
+        if not isinstance(self.sync_list_length_check, bool):
+            raise ValueError(
+                "Expected keyword argument `sync_list_length_check` to be a `bool` but got "
+                f"{self.sync_list_length_check}"
             )
 
         if kwargs:
@@ -500,6 +509,42 @@ class Metric(Module, ABC):
 
     def _sync_dist(self, dist_sync_fn: Callable = gather_all_tensors, process_group: Optional[Any] = None) -> None:
         input_dict = {attr: getattr(self, attr) for attr in self._reductions}
+
+        # Detect potential hang by verifying list state lengths match across ranks.
+        # This incurs an extra all_gather but prevents hard-to-debug distributed hangs.
+        if self.sync_list_length_check:
+            group = (
+                process_group if process_group is not None else (self.process_group or torch.distributed.group.WORLD)
+            )
+
+            list_state_attrs = [
+                attr
+                for attr, reduction_fn in self._reductions.items()
+                if reduction_fn is None and isinstance(input_dict[attr], list)
+            ]
+
+            if list_state_attrs:
+                local_lens = torch.tensor(
+                    [len(input_dict[attr]) for attr in list_state_attrs],
+                    device=self.device,
+                    dtype=torch.long,
+                )
+                world_size = torch.distributed.get_world_size(group)
+                all_lens = [torch.zeros_like(local_lens) for _ in range(world_size)]
+                torch.distributed.all_gather(all_lens, local_lens, group=group)
+                all_lens_tensor = torch.stack(all_lens)
+
+                for i, attr in enumerate(list_state_attrs):
+                    state_lens = all_lens_tensor[:, i]
+                    if not torch.all(state_lens == state_lens[0]):
+                        raise TorchMetricsUserError(
+                            f"Metric state '{attr}' has mismatched lengths across ranks: {state_lens.tolist()}.\n"
+                            "List states with dist_reduce_fx=None require equal lengths because each tensor "
+                            "is gathered individually; unequal lengths cause ranks to issue different numbers "
+                            "of collectives, resulting in a hang.\n"
+                            "Fix: use drop_last=True, ensure equal update() calls per rank, "
+                            "or use dist_reduce_fx='cat' with indexed tensors."
+                        )
 
         for attr, reduction_fn in self._reductions.items():
             # pre-concatenate metric states that are lists to reduce number of all_gather operations
