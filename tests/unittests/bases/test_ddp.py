@@ -14,6 +14,7 @@
 import os
 from copy import deepcopy
 from functools import partial
+from typing import Any
 
 import pytest
 import torch
@@ -342,3 +343,111 @@ def _test_sync_with_unequal_size_lists(rank):
 def test_sync_with_unequal_size_lists():
     """Test that synchronization of states can be enabled and disabled for compute."""
     pytest.pool.map(_test_sync_with_unequal_size_lists, range(NUM_PROCESSES))
+
+
+def _test_sync_list_length_check_raises(rank: int) -> None:
+    """Test that sync_list_length_check raises an error when list state lengths differ across ranks."""
+    setup_ddp(rank, NUM_PROCESSES)
+
+    class DummyNoneReduceListMetric(Metric):
+        full_state_update = True
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.add_state("x", default=[], dist_reduce_fx=None)
+
+        def update(self, x):
+            self.x.append(x)
+
+        def compute(self):
+            return torch.cat(self.x, dim=0) if self.x else tensor([])
+
+    metric = DummyNoneReduceListMetric(sync_list_length_check=True)
+
+    # Rank 0 gets 2 updates, rank 1 gets 1 update - this should cause a hang without the check
+    num_updates = 2 if rank == 0 else 1
+    for i in range(num_updates):
+        metric.update(tensor([float(rank * 10 + i)]))
+
+    with pytest.raises(TorchMetricsUserError, match="Metric state 'x' has mismatched lengths across ranks"):
+        metric.compute()
+
+
+def _test_sync_list_length_check_disabled(rank: int) -> None:
+    """Test that sync_list_length_check=False bypasses the length validation."""
+    setup_ddp(rank, NUM_PROCESSES)
+
+    class DummyNoneReduceListMetric(Metric):
+        full_state_update = True
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.add_state("x", default=[], dist_reduce_fx=None)
+
+        def update(self, x):
+            self.x.append(x)
+
+        def compute(self):
+            return torch.cat(self.x, dim=0) if self.x else tensor([])
+
+    # Disable the length check - note: in real scenarios with mismatched lengths
+    # and dist_reduce_fx=None, this would hang. For this test, we just verify
+    # the check is bypassed by using equal lengths.
+    metric = DummyNoneReduceListMetric(sync_list_length_check=False)
+    metric.update(tensor([float(rank)]))
+    # This should not raise even if sync_list_length_check logic was triggered
+    result = metric.compute()
+    assert result is not None
+
+
+def _test_sync_list_length_check_equal_lengths(rank: int) -> None:
+    """Test that sync_list_length_check passes when list state lengths are equal across ranks."""
+    setup_ddp(rank, NUM_PROCESSES)
+
+    class DummyNoneReduceListMetric(Metric):
+        full_state_update = True
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.add_state("x", default=[], dist_reduce_fx=None)
+
+        def update(self, x):
+            self.x.append(x)
+
+        def compute(self):
+            return torch.cat(self.x, dim=0) if self.x else tensor([])
+
+    metric = DummyNoneReduceListMetric(sync_list_length_check=True)
+
+    # All ranks get equal updates - this should work fine
+    for i in range(2):
+        metric.update(tensor([float(rank * 10 + i)]))
+
+    # Should not raise since lengths are equal
+    result = metric.compute()
+    assert result is not None
+    assert len(result) == 2 * NUM_PROCESSES  # Each rank contributed 2 tensors
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_sync_list_length_check_raises():
+    """Test that sync_list_length_check raises an error when list lengths differ."""
+    pytest.pool.map(_test_sync_list_length_check_raises, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_sync_list_length_check_disabled():
+    """Test that sync_list_length_check=False bypasses length validation."""
+    pytest.pool.map(_test_sync_list_length_check_disabled, range(NUM_PROCESSES))
+
+
+@pytest.mark.DDP
+@pytest.mark.skipif(_IS_WINDOWS, reason="DDP not available on windows")
+@pytest.mark.skipif(not USE_PYTEST_POOL, reason="DDP pool is not available.")
+def test_sync_list_length_check_equal_lengths():
+    """Test that sync_list_length_check passes with equal lengths across ranks."""
+    pytest.pool.map(_test_sync_list_length_check_equal_lengths, range(NUM_PROCESSES))
